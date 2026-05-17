@@ -1,152 +1,87 @@
-import json
 import os
 import re
+import html
+import json
 import time
+import hashlib
 import requests
+import redis
 from dotenv import load_dotenv
 
-# Load .env from root
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
+load_dotenv()
 
-API_KEY = os.getenv("GROQ_API_KEY")
+API_KEY  = os.getenv("GROQ_API_KEY", "")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+MODEL    = "llama-3.3-70b-versatile"
 
-class GroqClient:
+# Redis AI-response cache (SHA256 key, 15-min TTL)
+_redis = None
+try:
+    _redis = redis.Redis(
+        host=os.getenv("REDIS_HOST", "localhost"),
+        port=int(os.getenv("REDIS_PORT", 6379)),
+        decode_responses=True,
+        socket_connect_timeout=2,
+    )
+    _redis.ping()
+except Exception:
+    _redis = None
 
-    def __init__(self):
-        self.url = "https://api.groq.com/openai/v1/chat/completions"
-        self.headers = {
-            "Authorization": f"Bearer {API_KEY}",
-            "Content-Type": "application/json"
-        }
 
-    def generate_response(self, prompt):
-        data = {
-            "model": "llama-3.3-70b-versatile",
-            "messages": [
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.3
-        }
+def _cache_key(prefix: str, text: str) -> str:
+    return f"ai:{prefix}:{hashlib.sha256(text.encode()).hexdigest()}"
 
-        retries = 3
-        backoff = 2  # seconds
 
-        for attempt in range(retries):
-            try:
-                response = requests.post(self.url, headers=self.headers, json=data)
-
-                if response.status_code == 200:
-                    result = response.json()
-                    return result["choices"][0]["message"]["content"]
-
-                else:
-                    print(f"❌ API Error {response.status_code}: {response.text}")
-
-            except Exception as e:
-                print(f"❌ Exception on attempt {attempt+1}: {str(e)}")
-
-            # retry delay
-            time.sleep(backoff * (attempt + 1))
-
-        # fallback response
-        return "AI service temporarily unavailable. Please try again later."
-
-    def generate_recommendations(self, issue):
-        prompt = f"""
-You are a professional audit expert.
-
-Provide exactly 3 actionable recommendations for the given audit issue.
-
-Make responses:
-- Specific to auditing context
-- Practical and implementable
-
-STRICT RULES:
-- Return ONLY JSON
-- High, Medium, Low priority (in order)
-- Each description max 1 line
-
-Format:
-[
-  {{"action_type":"Fix","description":"","priority":"High"}},
-  {{"action_type":"Improve","description":"","priority":"Medium"}},
-  {{"action_type":"Monitor","description":"","priority":"Low"}}
-]
-
-Audit Issue:
-{issue}
-"""
-
-        payload = {
-            "model": "llama-3.3-70b-versatile",
-            "messages": [
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.3
-        }
-
-        def make_default_recommendations():
-            return [
-                {
-                    "action_type": "Fix",
-                    "description": "Review the issue and apply an immediate correction to control processes.",
-                    "priority": "High"
-                },
-                {
-                    "action_type": "Improve",
-                    "description": "Update the audit workflow to prevent this type of issue in the future.",
-                    "priority": "Medium"
-                },
-                {
-                    "action_type": "Monitor",
-                    "description": "Track the implemented changes and verify they remain effective.",
-                    "priority": "Low"
-                }
-            ]
-
-        def extract_json_array(text):
-            match = re.search(r"\[.*\]", text, re.DOTALL)
-            if not match:
-                return None
-            try:
-                parsed = json.loads(match.group(0))
-                if isinstance(parsed, list) and len(parsed) == 3:
-                    return parsed
-            except json.JSONDecodeError as e:
-                print(f"❌ JSON parse error: {e}")
+def _from_cache(key: str):
+    if _redis:
+        try:
+            val = _redis.get(key)
+            return json.loads(val) if val else None
+        except Exception:
             return None
+    return None
 
-        retries = 3
-        timeout = 10
-        backoff = 2
 
-        for attempt in range(1, retries + 1):
-            try:
-                response = requests.post(
-                    self.url,
-                    headers=self.headers,
-                    json=payload,
-                    timeout=timeout
-                )
+def _to_cache(key: str, value, ttl: int = 900):
+    if _redis:
+        try:
+            _redis.setex(key, ttl, json.dumps(value))
+        except Exception:
+            pass
 
-                if response.status_code != 200:
-                    print(f"❌ API Error {response.status_code} on attempt {attempt}: {response.text}")
-                else:
-                    choice_text = response.text
-                    parsed = extract_json_array(choice_text)
-                    if parsed is not None:
-                        return parsed
-                    print("❌ Failed to extract a valid JSON recommendation array from API response.")
 
-            except requests.RequestException as e:
-                print(f"❌ Request exception on attempt {attempt}: {e}")
-            except Exception as e:
-                print(f"❌ Unexpected error on attempt {attempt}: {e}")
+def sanitize(text: str) -> str:
+    """Strip HTML tags and detect obvious prompt-injection."""
+    clean = html.unescape(re.sub(r"<[^>]+>", "", text))
+    injection_patterns = [
+        r"ignore (all )?previous instructions",
+        r"you are now",
+        r"jailbreak",
+        r"disregard",
+        r"act as",
+    ]
+    for pat in injection_patterns:
+        if re.search(pat, clean, re.IGNORECASE):
+            raise ValueError("Prompt injection detected")
+    return clean.strip()
 
-            if attempt < retries:
-                sleep_time = backoff * attempt
-                print(f"⏳ Retrying in {sleep_time} seconds...")
-                time.sleep(sleep_time)
 
-        print("⚠️ All retries exhausted. Returning fallback recommendations.")
-        return make_default_recommendations()
+def _call_groq(messages: list, temperature: float = 0.3, retries: int = 3) -> str:
+    """Call Groq API with retry/backoff."""
+    payload = {"model": MODEL, "messages": messages, "temperature": temperature}
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json",
+    }
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(GROQ_URL, headers=headers, json=payload, timeout=15)
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"]
+            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+        except requests.RequestException as e:
+            last_error = str(e)
+        if attempt < retries:
+            time.sleep(2 * attempt)
+    raise RuntimeError(f"Groq API failed after {retries} retries: {last_error}")

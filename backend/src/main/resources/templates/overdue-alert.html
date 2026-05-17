@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <title>Overdue Audit Issue Alert</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #f5f5f5; margin: 0; padding: 20px; }
+    .card { background: white; border-radius: 8px; padding: 24px; max-width: 600px; margin: auto;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+    .badge { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 13px;
+             font-weight: bold; background: #dc2626; color: white; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; }
+    td { padding: 8px 0; border-bottom: 1px solid #eee; font-size: 14px; }
+    td:first-child { color: #666; width: 140px; }
+    .footer { margin-top: 24px; font-size: 12px; color: #999; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="color:#1B4F8A;">⚠ Overdue Audit Issue Alert</h2>
+    <p>The following audit issue assigned to you is <strong>overdue</strong> and requires immediate attention:</p>
+    <span class="badge" th:text="'Aging: ' + ${agingDays} + ' days'"></span>
+    <table>
+      <tr><td>ID</td><td th:text="${issue.id}"></td></tr>
+      <tr><td>Title</td><td th:text="${issue.title}"></td></tr>
+      <tr><td>Department</td><td th:text="${issue.department}"></td></tr>
+      <tr><td>Status</td><td th:text="${issue.status}"></td></tr>
+      <tr><td>Severity</td><td th:text="${issue.severity}"></td></tr>
+      <tr><td>Due Date</td><td th:text="${issue.dueDate}"></td></tr>
+    </table>
+    <p style="margin-top:16px;">Please log in to the Audit Tracker and update the issue status immediately.</p>
+    <div class="footer">Audit Issue Aging Tracker &mdash; Automated Notification</div>
+  </div>
+</body>
+</html>

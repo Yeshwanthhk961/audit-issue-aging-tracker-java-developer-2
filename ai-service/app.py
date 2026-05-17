@@ -1,69 +1,62 @@
-from flask import Flask, request, jsonify
-from services.groq_client import GroqClient
-from datetime import datetime
+import os
+from flask import Flask, jsonify, request
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from dotenv import load_dotenv
+
+from routes.describe  import describe_bp
+from routes.recommend import recommend_bp
+from routes.report    import report_bp
+from routes.health    import health_bp
+
+# Try to load .env from current dir or parent dir
+load_dotenv()
+if not os.getenv("REDIS_HOST"):
+    load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+
 
 app = Flask(__name__)
-client = GroqClient()
+
+# ── Rate limiting ──────────────────────────────────────────────
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["30 per minute"],
+    storage_uri=f"redis://{os.getenv('REDIS_HOST','localhost')}:{os.getenv('REDIS_PORT',6379)}",
+    storage_options={"socket_connect_timeout": 2},
+    strategy="fixed-window",
+)
+
+# ── Input size guard (middleware) ──────────────────────────────
+@app.before_request
+def limit_payload_size():
+    max_bytes = 1024 * 10  # 10 KB
+    if request.content_length and request.content_length > max_bytes:
+        return jsonify({"error": "Request payload too large"}), 413
 
 
-@app.route("/describe", methods=["POST"])
-def describe():
-
-    data = request.get_json()
-
-    # ✅ Input validation
-    if not data or "issue" not in data:
-        return jsonify({"error": "Invalid input: 'issue' field required"}), 400
-
-    issue = data["issue"]
-
-    if not isinstance(issue, str) or len(issue.strip()) < 5:
-        return jsonify({"error": "Issue must be a valid string (min 5 chars)"}), 400
-
-    try:
-        # ✅ Call GroqClient
-        ai_response = client.generate_response(issue)
-
-        # ✅ Structured JSON response
-        return jsonify({
-            "description": ai_response,
-            "generated_at": datetime.utcnow().isoformat()
-        })
-
-    except Exception as e:
-        return jsonify({
-            "error": "Internal server error",
-            "details": str(e)
-        }), 500
+# ── Register blueprints ────────────────────────────────────────
+app.register_blueprint(describe_bp)
+app.register_blueprint(recommend_bp)
+app.register_blueprint(report_bp)
+app.register_blueprint(health_bp)
 
 
-@app.route("/recommend", methods=["POST"])
-def recommend():
+# ── 429 / 400 JSON handlers ────────────────────────────────────
+@app.errorhandler(429)
+def rate_limit_exceeded(e):
+    return jsonify({"error": "Rate limit exceeded. Max 30 requests/minute."}), 429
 
-    data = request.get_json()
 
-    if not data or "issue" not in data:
-        return jsonify({"error": "Invalid input"}), 400
+@app.errorhandler(404)
+def not_found(e):
+    return jsonify({"error": "Endpoint not found"}), 404
 
-    issue = data["issue"]
 
-    if not isinstance(issue, str) or len(issue.strip()) < 5:
-        return jsonify({"error": "Issue must be valid"}), 400
-
-    try:
-        recommendations = client.generate_recommendations(issue)
-
-        return jsonify({
-            "recommendations": recommendations,
-            "generated_at": datetime.utcnow().isoformat()
-        })
-
-    except Exception as e:
-        return jsonify({
-            "error": "Internal server error",
-            "details": str(e)
-        }), 500
+@app.errorhandler(500)
+def server_error(e):
+    return jsonify({"error": "Internal server error"}), 500
 
 
 if __name__ == "__main__":
-    app.run(port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)
